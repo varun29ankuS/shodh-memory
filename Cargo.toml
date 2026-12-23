@@ -116,7 +116,7 @@ path = "src/bin/recall_eval.rs"
 # at runtime from SHODH_SPACY_MODEL_PATH (asset not committed, like GLiNER/MiniLM).
 spacy-rusty = { path = "crates/spacy-rusty" }
 # MCP Protocol
-rmcp = { version = "1.4", features = ["server", "macros", "transport-io"] }
+rmcp = { version = "3.17", features = ["server", "macros", "transport-io"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 # Global allocator — replaces Windows default heap (eliminates segment doubling / commit bloat)
 mimalloc = "0.1"
@@ -220,7 +220,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "blo
 
 # Auto-download for models and ONNX runtime
 ureq = { version = "3.0", features = ["json"] }
-zip = { version = "7.0", default-features = false, features = ["deflate"] }
+zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 flate2 = "1.1"
 tar = "0.4"
 
