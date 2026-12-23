@@ -1,0 +1,73 @@
+name: Fetch ONNX Runtime (linux-x64)
+description: >
+  Installs the ONNX Runtime pinned in src/embeddings/downloader.rs at
+  models/onnxruntime/libonnxruntime.so, verified against the SHA-256 pinned
+  next to it.
+inputs:
+  token:
+    description: Token for the GitHub API download route.
+    required: true
+runs:
+  using: composite
+  steps:
+    # downloader.rs is the single source of truth for the version and checksum,
+    # so CI can never test a different runtime from the one users install.
+    - name: Read the pinned version and checksum
+      id: pin
+      shell: bash
+      run: |
+        set -euo pipefail
+        SRC=src/embeddings/downloader.rs
+        VERSION=$(grep -oP 'ONNX_RUNTIME_VERSION: &str = "\K[0-9.]+' "$SRC" || true)
+        SHA256=$(grep -A2 '"linux-x64",' "$SRC" | grep -oP '"\K[0-9a-f]{64}(?=")' | head -1 || true)
+        if [ -z "$VERSION" ] || [ -z "$SHA256" ]; then
+          echo "::error::Could not read the ONNX Runtime version and linux-x64 checksum from $SRC"
+          exit 1
+        fi
+        echo "Pinned ONNX Runtime: $VERSION ($SHA256)"
+        echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+        echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
+
+    - name: Cache ONNX Runtime
+      id: cache
+      uses: actions/cache@v6
+      with:
+        path: models/onnxruntime
+        key: onnxruntime-linux-x64-${{ steps.pin.outputs.sha256 }}
+
+    # Two independent routes. The public download URL has answered 404 for
+    # assets that exist, and plain `curl --retry` does not retry a 404. The
+    # release API is the second route. Both must match the pinned checksum.
+    - name: Download, verify and install
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        VERSION: ${{ steps.pin.outputs.version }}
+        SHA256: ${{ steps.pin.outputs.sha256 }}
+        GH_TOKEN: ${{ inputs.token }}
+      run: |
+        set -euo pipefail
+        NAME="onnxruntime-linux-x64-${VERSION}"
+        WORK=$(mktemp -d)
+        TGZ="$WORK/$NAME.tgz"
+        verified() { [ -s "$TGZ" ] && echo "$SHA256  $TGZ" | sha256sum --check --status; }
+
+        curl -fL --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 30 --max-time 300 -o "$TGZ" \
+          "https://github.com/microsoft/onnxruntime/releases/download/v${VERSION}/${NAME}.tgz" || true
+        if ! verified; then
+          echo "::warning::Public download failed or did not match its checksum; using the release API."
+          gh release download "v${VERSION}" --repo microsoft/onnxruntime --pattern "$NAME.tgz" --dir "$WORK" --clobber
+        fi
+        verified || { echo "::error::ONNX Runtime archive does not match the pinned SHA-256"; exit 1; }
+
+        tar -xzf "$TGZ" -C "$WORK"
+        # Pick the largest real (non-symlink) library, excluding the
+        # providers_shared stub: the same rule as extract_onnx_runtime in
+        # downloader.rs (#223, #250).
+        REAL=$(find "$WORK/$NAME/lib" -maxdepth 1 -type f -name 'libonnxruntime.so*' -printf '%s %p\n' | sort -rn | head -1 | cut -d' ' -f2-)
+        [ -n "$REAL" ] || { echo "::error::libonnxruntime.so not found in the archive"; exit 1; }
+        mkdir -p models/onnxruntime
+        cp "$REAL" models/onnxruntime/libonnxruntime.so
+        SIZE=$(stat -c%s models/onnxruntime/libonnxruntime.so)
+        [ "$SIZE" -ge 1000000 ] || { echo "::error::libonnxruntime.so is only $SIZE bytes"; exit 1; }
+        ls -la models/onnxruntime

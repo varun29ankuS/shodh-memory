@@ -190,6 +190,12 @@ jobs:
         working-directory: seat
         run: npm ci
 
+      # seat/ had no audit, so critical advisories in its dependencies went
+      # unnoticed. Same threshold as the dashboard.
+      - name: Audit
+        working-directory: seat
+        run: npm audit --audit-level=high
+
       - name: Typecheck
         working-directory: seat
         run: npm run typecheck
@@ -455,17 +461,6 @@ jobs:
       # pre-supplying them keeps the run fully offline while using the real
       # NER/embedder — never the silent fallback (SHODH_ALLOW_SIMPLIFIED_EMBEDDINGS
       # is deliberately never set here).
-      - name: Determine pinned ONNX Runtime version
-        id: ort-version
-        run: |
-          VERSION=$(grep -oP 'ONNX_RUNTIME_VERSION: &str = "\K[0-9.]+' src/embeddings/downloader.rs)
-          if [ -z "$VERSION" ]; then
-            echo "::error::Could not extract ONNX_RUNTIME_VERSION from src/embeddings/downloader.rs"
-            exit 1
-          fi
-          echo "Pinned ONNX Runtime version: $VERSION"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-
       - name: Cache GLiNER typer assets
         id: gliner-cache
         uses: actions/cache@v6
@@ -482,38 +477,10 @@ jobs:
           gh release download gliner-bi-edge-onnx-v1 --repo "$GITHUB_REPOSITORY" --dir models/gliner-bi-edge
           ls -la models/gliner-bi-edge
 
-      - name: Cache ONNX Runtime
-        id: ort-cache
-        uses: actions/cache@v6
-        with:
-          path: models/onnxruntime
-          key: onnxruntime-v${{ steps.ort-version.outputs.version }}-linux-x64
-
       - name: Fetch ONNX Runtime
-        if: steps.ort-cache.outputs.cache-hit != 'true'
-        run: |
-          set -euo pipefail
-          V="${{ steps.ort-version.outputs.version }}"
-          mkdir -p models/onnxruntime
-          curl -fL --retry 5 --retry-delay 5 --connect-timeout 30 -o /tmp/ort.tgz \
-            "https://github.com/microsoft/onnxruntime/releases/download/v${V}/onnxruntime-linux-x64-${V}.tgz"
-          tar -xzf /tmp/ort.tgz -C /tmp
-          # Pick the largest real (non-symlink) libonnxruntime.so* file, excluding
-          # libonnxruntime_providers_shared.so stubs — mirrors the selection logic
-          # in src/embeddings/downloader.rs::extract_onnx_runtime (fixes #223/#250:
-          # entry ordering and provider stubs must never clobber the real lib).
-          REAL=$(find "/tmp/onnxruntime-linux-x64-${V}/lib" -maxdepth 1 -type f -name 'libonnxruntime.so*' ! -name 'libonnxruntime_*' -printf '%s %p\n' | sort -rn | head -1 | cut -d' ' -f2-)
-          if [ -z "$REAL" ]; then
-            echo "::error::Could not find libonnxruntime.so in extracted archive"
-            exit 1
-          fi
-          cp "$REAL" models/onnxruntime/libonnxruntime.so
-          SIZE=$(stat -c%s models/onnxruntime/libonnxruntime.so)
-          if [ "$SIZE" -lt 1000000 ]; then
-            echo "::error::Extracted libonnxruntime.so is only $SIZE bytes — expected >1MB real runtime"
-            exit 1
-          fi
-          ls -la models/onnxruntime
+        uses: ./.github/actions/fetch-onnx-runtime
+        with:
+          token: ${{ github.token }}
 
       - name: Cache MiniLM embedder weights
         id: minilm-cache
@@ -603,17 +570,6 @@ jobs:
       # pre-supplying them keeps the run fully offline while using the real
       # NER/embedder — never the silent fallback (SHODH_ALLOW_SIMPLIFIED_EMBEDDINGS
       # is deliberately never set here).
-      - name: Determine pinned ONNX Runtime version
-        id: ort-version
-        run: |
-          VERSION=$(grep -oP 'ONNX_RUNTIME_VERSION: &str = "\K[0-9.]+' src/embeddings/downloader.rs)
-          if [ -z "$VERSION" ]; then
-            echo "::error::Could not extract ONNX_RUNTIME_VERSION from src/embeddings/downloader.rs"
-            exit 1
-          fi
-          echo "Pinned ONNX Runtime version: $VERSION"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-
       - name: Cache GLiNER typer assets
         id: gliner-cache
         uses: actions/cache@v6
@@ -630,38 +586,10 @@ jobs:
           gh release download gliner-bi-edge-onnx-v1 --repo "$GITHUB_REPOSITORY" --dir models/gliner-bi-edge
           ls -la models/gliner-bi-edge
 
-      - name: Cache ONNX Runtime
-        id: ort-cache
-        uses: actions/cache@v6
-        with:
-          path: models/onnxruntime
-          key: onnxruntime-v${{ steps.ort-version.outputs.version }}-linux-x64
-
       - name: Fetch ONNX Runtime
-        if: steps.ort-cache.outputs.cache-hit != 'true'
-        run: |
-          set -euo pipefail
-          V="${{ steps.ort-version.outputs.version }}"
-          mkdir -p models/onnxruntime
-          curl -fL --retry 5 --retry-delay 5 --connect-timeout 30 -o /tmp/ort.tgz \
-            "https://github.com/microsoft/onnxruntime/releases/download/v${V}/onnxruntime-linux-x64-${V}.tgz"
-          tar -xzf /tmp/ort.tgz -C /tmp
-          # Pick the largest real (non-symlink) libonnxruntime.so* file, excluding
-          # libonnxruntime_providers_shared.so stubs — mirrors the selection logic
-          # in src/embeddings/downloader.rs::extract_onnx_runtime (fixes #223/#250:
-          # entry ordering and provider stubs must never clobber the real lib).
-          REAL=$(find "/tmp/onnxruntime-linux-x64-${V}/lib" -maxdepth 1 -type f -name 'libonnxruntime.so*' ! -name 'libonnxruntime_*' -printf '%s %p\n' | sort -rn | head -1 | cut -d' ' -f2-)
-          if [ -z "$REAL" ]; then
-            echo "::error::Could not find libonnxruntime.so in extracted archive"
-            exit 1
-          fi
-          cp "$REAL" models/onnxruntime/libonnxruntime.so
-          SIZE=$(stat -c%s models/onnxruntime/libonnxruntime.so)
-          if [ "$SIZE" -lt 1000000 ]; then
-            echo "::error::Extracted libonnxruntime.so is only $SIZE bytes — expected >1MB real runtime"
-            exit 1
-          fi
-          ls -la models/onnxruntime
+        uses: ./.github/actions/fetch-onnx-runtime
+        with:
+          token: ${{ github.token }}
 
       - name: Cache MiniLM embedder weights
         id: minilm-cache
