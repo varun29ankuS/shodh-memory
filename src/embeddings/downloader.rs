@@ -21,7 +21,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// URLs for MiniLM model files (hosted on HuggingFace)
 /// Full model is 90MB, quantized is 23MB - we download quantized for edge devices
@@ -148,20 +148,80 @@ const CROSS_ENCODER_FP32_ASSET: (&str, &str, &str) = (
 /// every embedder call into a 500 while /health still reported healthy).
 pub const ONNX_RUNTIME_VERSION: &str = "1.23.2";
 
-/// ONNX Runtime download URL for this platform, derived from the pinned version.
-fn onnx_runtime_url() -> String {
-    #[cfg(target_os = "windows")]
-    let (platform, ext) = ("win-x64", "zip");
-    #[cfg(target_os = "linux")]
-    let (platform, ext) = ("linux-x64", "tgz");
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    let (platform, ext) = ("osx-arm64", "tgz");
-    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-    let (platform, ext) = ("osx-x86_64", "tgz");
+/// A published ONNX Runtime archive for one platform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OnnxRuntimeAsset {
+    /// Platform component of the archive name.
+    platform: &'static str,
+    ext: &'static str,
+    /// SHA-256 of the archive for [`ONNX_RUNTIME_VERSION`], as published by
+    /// GitHub for the release asset. Must be updated together with the version.
+    sha256: &'static str,
+}
+
+/// The ONNX Runtime archive for an `(os, arch)` pair, named as in
+/// `std::env::consts`. Takes the pair as arguments so every supported platform
+/// is testable from any host. An unsupported platform is an error: loading
+/// another architecture's library can only fail later and less clearly.
+fn onnx_runtime_asset(os: &str, arch: &str) -> Result<OnnxRuntimeAsset> {
+    let (platform, ext, sha256) = match (os, arch) {
+        ("windows", "x86_64") => (
+            "win-x64",
+            "zip",
+            "0b38df9af21834e41e73d602d90db5cb06dbd1ca618948b8f1d66d607ac9f3cd",
+        ),
+        ("linux", "x86_64") => (
+            "linux-x64",
+            "tgz",
+            "1fa4dcaef22f6f7d5cd81b28c2800414350c10116f5fdd46a2160082551c5f9b",
+        ),
+        ("linux", "aarch64") => (
+            "linux-aarch64",
+            "tgz",
+            "7c63c73560ed76b1fac6cff8204ffe34fe180e70d6582b5332ec094810241e5c",
+        ),
+        ("macos", "aarch64") => (
+            "osx-arm64",
+            "tgz",
+            "b4d513ab2b26f088c66891dbbc1408166708773d7cc4163de7bdca0e9bbb7856",
+        ),
+        ("macos", "x86_64") => (
+            "osx-x86_64",
+            "tgz",
+            "d10359e16347b57d9959f7e80a225a5b4a66ed7d7e007274a15cae86836485a6",
+        ),
+        _ => anyhow::bail!(
+            "No prebuilt ONNX Runtime {ONNX_RUNTIME_VERSION} is configured for {os}/{arch}. \
+             Set ORT_DYLIB_PATH to a compatible ONNX Runtime library."
+        ),
+    };
+    Ok(OnnxRuntimeAsset {
+        platform,
+        ext,
+        sha256,
+    })
+}
+
+/// Download URL of an ONNX Runtime archive at the pinned version.
+fn onnx_runtime_url(asset: &OnnxRuntimeAsset) -> String {
     format!(
         "https://github.com/microsoft/onnxruntime/releases/download/v{v}/onnxruntime-{platform}-{v}.{ext}",
-        v = ONNX_RUNTIME_VERSION
+        v = ONNX_RUNTIME_VERSION,
+        platform = asset.platform,
+        ext = asset.ext,
     )
+}
+
+/// Name of the runtime cache directory for an `(os, arch)` pair.
+///
+/// Linux aarch64 has its own name because earlier releases downloaded the
+/// x86-64 library there into the plain `v<version>` directory. A separate
+/// directory means that unusable library is never picked up again.
+fn onnx_runtime_cache_key(os: &str, arch: &str) -> String {
+    match (os, arch) {
+        ("linux", "aarch64") => format!("v{ONNX_RUNTIME_VERSION}-linux-aarch64"),
+        _ => format!("v{ONNX_RUNTIME_VERSION}"),
+    }
 }
 
 /// Get the cache directory for shodh-memory
@@ -315,7 +375,10 @@ pub fn download_cross_encoder_models(
 pub fn get_onnx_runtime_dir() -> PathBuf {
     get_cache_dir()
         .join("onnxruntime")
-        .join(format!("v{ONNX_RUNTIME_VERSION}"))
+        .join(onnx_runtime_cache_key(
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+        ))
 }
 
 /// Check if embedding model files are downloaded and valid
@@ -541,41 +604,106 @@ fn compute_checksum(path: &Path) -> Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// Overall timeout for a single model / ONNX-runtime download.
+/// Overall time budget for a single model / ONNX-runtime download, shared by
+/// all of its attempts.
 ///
 /// A backstop so a stalled connection cannot hang the download (and first-use
 /// initialisation) forever. Generous enough for a ~50MB artefact on a slow link.
-const DOWNLOAD_TIMEOUT_SECS: u64 = 600;
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// Download a file from URL to path with progress and optional checksum verification
-fn download_file(
-    url: &str,
-    path: &PathBuf,
-    progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
-) -> Result<()> {
-    download_file_with_checksum(url, path, progress, None)
-}
+/// Waits between download attempts; one more attempt than there are waits.
+const DOWNLOAD_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+];
 
-/// Download a file with SHA-256 checksum verification
+/// Download a file with optional SHA-256 verification, retrying failures.
 fn download_file_with_checksum(
     url: &str,
-    path: &PathBuf,
+    path: &Path,
     progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
     expected_checksum: Option<&str>,
 ) -> Result<()> {
-    tracing::info!("Downloading {} to {:?}", url, path);
+    download_with_retries(
+        url,
+        path,
+        progress,
+        expected_checksum,
+        &DOWNLOAD_RETRY_DELAYS,
+    )
+}
 
-    // Create parent directories
+/// Every failure is retried, 404 included: release hosts have answered 404 for
+/// assets that exist, and the attempts are bounded. The file only appears at
+/// `path` once it is complete and verified, so an interrupted download can
+/// never be mistaken for a finished one.
+fn download_with_retries(
+    url: &str,
+    path: &Path,
+    progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
+    expected_checksum: Option<&str>,
+    retry_delays: &[Duration],
+) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).context("Failed to create cache directory")?;
     }
+
+    // Unique per process, so two processes starting together cannot interleave
+    // writes into one file.
+    let mut partial = path.as_os_str().to_owned();
+    partial.push(format!(".{}.partial", std::process::id()));
+    let partial = PathBuf::from(partial);
+
+    let deadline = Instant::now() + DOWNLOAD_TIMEOUT;
+    let mut attempt = 0;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let result = download_attempt(url, &partial, progress, expected_checksum, remaining)
+            .and_then(|()| {
+                fs::rename(&partial, path)
+                    .with_context(|| format!("Failed to move download into place at {path:?}"))
+            });
+        let error = match result {
+            Ok(()) => return Ok(()),
+            Err(error) => error,
+        };
+
+        if let Err(e) = fs::remove_file(&partial) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!("Failed to remove partial download {partial:?}: {e}");
+            }
+        }
+
+        let delay = retry_delays
+            .get(attempt)
+            .copied()
+            .filter(|delay| Instant::now() + *delay < deadline);
+        attempt += 1;
+        let Some(delay) = delay else {
+            return Err(error.context(format!("Download failed after {attempt} attempt(s)")));
+        };
+        tracing::warn!("Download attempt {attempt} failed, retrying in {delay:?}: {error:#}");
+        std::thread::sleep(delay);
+    }
+}
+
+/// One download attempt, written to `path`.
+fn download_attempt(
+    url: &str,
+    path: &Path,
+    progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
+    expected_checksum: Option<&str>,
+    timeout: Duration,
+) -> Result<()> {
+    tracing::info!("Downloading {} to {:?}", url, path);
 
     // Use ureq for simple HTTP downloads (blocking, no async runtime needed).
     // timeout_global bounds the whole call (connect + headers + body) so a
     // stalled connection cannot hang the download indefinitely.
     let response = ureq::get(url)
         .config()
-        .timeout_global(Some(Duration::from_secs(DOWNLOAD_TIMEOUT_SECS)))
+        .timeout_global(Some(timeout))
         .build()
         .call()
         .context(format!("Failed to download from {url}"))?;
@@ -626,12 +754,8 @@ fn download_file_with_checksum(
 
     if let Some(expected) = expected_checksum {
         if actual_checksum != expected.to_lowercase() {
-            // Delete the corrupted file - log if deletion fails
-            if let Err(e) = fs::remove_file(path) {
-                tracing::error!("Failed to delete corrupted file {path:?}: {e}");
-            }
             anyhow::bail!(
-                "Checksum verification failed for {path:?}. Expected: {expected}, Got: {actual_checksum}. File deleted for security."
+                "Checksum verification failed for {url}. Expected: {expected}, Got: {actual_checksum}. Download discarded."
             );
         }
         tracing::info!("Checksum verified for {path:?}");
@@ -787,21 +911,19 @@ pub fn download_onnx_runtime(progress: Option<ProgressCallback>) -> Result<PathB
         return get_onnx_runtime_path().ok_or_else(|| anyhow::anyhow!("ONNX Runtime not found"));
     }
 
+    let asset = onnx_runtime_asset(std::env::consts::OS, std::env::consts::ARCH)?;
+
     tracing::info!("Downloading ONNX Runtime to {:?}", onnx_dir);
     fs::create_dir_all(&onnx_dir)?;
 
     // Download the archive
-    let archive_name = if cfg!(target_os = "windows") {
-        "onnxruntime.zip"
-    } else {
-        "onnxruntime.tgz"
-    };
-    let archive_path = onnx_dir.join(archive_name);
+    let archive_path = onnx_dir.join(format!("onnxruntime.{}", asset.ext));
 
-    download_file(
-        &onnx_runtime_url(),
+    download_file_with_checksum(
+        &onnx_runtime_url(&asset),
         &archive_path,
         progress.as_ref().map(|p| p.as_ref()),
+        Some(asset.sha256),
     )?;
 
     // Extract the archive
@@ -1223,7 +1345,10 @@ mod tests {
         let dir = get_onnx_runtime_dir();
         let s = dir.to_string_lossy().replace('\\', "/");
         assert!(
-            s.ends_with(&format!("onnxruntime/v{ONNX_RUNTIME_VERSION}")),
+            s.ends_with(&format!(
+                "onnxruntime/{}",
+                onnx_runtime_cache_key(std::env::consts::OS, std::env::consts::ARCH)
+            )),
             "runtime cache dir must be version-keyed, got {s}"
         );
     }
@@ -1233,13 +1358,159 @@ mod tests {
     /// 1.23-requiring binary trusted).
     #[test]
     fn onnx_runtime_url_embeds_pinned_version() {
-        let url = onnx_runtime_url();
-        assert!(url.starts_with("https://github.com/microsoft/onnxruntime/releases/download/"));
-        assert_eq!(
-            url.matches(ONNX_RUNTIME_VERSION).count(),
-            2,
-            "version must appear in both the tag and the artifact name: {url}"
+        for (os, arch) in SUPPORTED_ORT_PLATFORMS {
+            let url = onnx_runtime_url(&onnx_runtime_asset(os, arch).unwrap());
+            assert!(url.starts_with("https://github.com/microsoft/onnxruntime/releases/download/"));
+            assert_eq!(
+                url.matches(ONNX_RUNTIME_VERSION).count(),
+                2,
+                "version must appear in both the tag and the artifact name: {url}"
+            );
+        }
+    }
+
+    const SUPPORTED_ORT_PLATFORMS: [(&str, &str); 5] = [
+        ("windows", "x86_64"),
+        ("linux", "x86_64"),
+        ("linux", "aarch64"),
+        ("macos", "aarch64"),
+        ("macos", "x86_64"),
+    ];
+
+    /// Every Linux machine used to be given the x86-64 library, which an ARM
+    /// board cannot load.
+    #[test]
+    fn onnx_runtime_asset_matches_the_architecture() {
+        let platform = |os, arch| onnx_runtime_asset(os, arch).unwrap().platform;
+        assert_eq!(platform("linux", "x86_64"), "linux-x64");
+        assert_eq!(platform("linux", "aarch64"), "linux-aarch64");
+        assert_eq!(platform("macos", "aarch64"), "osx-arm64");
+        assert_eq!(platform("macos", "x86_64"), "osx-x86_64");
+        assert_eq!(platform("windows", "x86_64"), "win-x64");
+    }
+
+    #[test]
+    fn onnx_runtime_asset_rejects_unsupported_platforms() {
+        for (os, arch) in [
+            ("linux", "arm"),
+            ("linux", "riscv64"),
+            ("freebsd", "x86_64"),
+        ] {
+            let error = onnx_runtime_asset(os, arch).unwrap_err().to_string();
+            assert!(error.contains("ORT_DYLIB_PATH"), "{os}/{arch}: {error}");
+        }
+    }
+
+    #[test]
+    fn onnx_runtime_checksums_are_distinct_sha256() {
+        let mut seen = std::collections::HashSet::new();
+        for (os, arch) in SUPPORTED_ORT_PLATFORMS {
+            let sha = onnx_runtime_asset(os, arch).unwrap().sha256;
+            assert_eq!(sha.len(), 64, "{os}/{arch}");
+            assert!(sha.bytes().all(|b| b.is_ascii_hexdigit()), "{os}/{arch}");
+            assert!(seen.insert(sha), "{os}/{arch} repeats another checksum");
+        }
+    }
+
+    /// An ARM board that cached the wrong library must not load it again;
+    /// everyone else keeps the runtime they already have.
+    #[test]
+    fn onnx_runtime_cache_key_abandons_the_mismatched_arm_cache() {
+        let plain = format!("v{ONNX_RUNTIME_VERSION}");
+        assert_eq!(onnx_runtime_cache_key("linux", "x86_64"), plain);
+        assert_eq!(onnx_runtime_cache_key("macos", "aarch64"), plain);
+        assert_eq!(onnx_runtime_cache_key("windows", "x86_64"), plain);
+        assert_ne!(onnx_runtime_cache_key("linux", "aarch64"), plain);
+    }
+
+    /// Serves one canned `(status line, body)` response per connection, then
+    /// stops listening. Returns the URL and a handle yielding the number served.
+    fn serve(
+        responses: Vec<(&'static str, &'static [u8])>,
+    ) -> (String, std::thread::JoinHandle<usize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/asset", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let mut served = 0;
+            for (status, body) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut byte = [0u8; 1];
+                while !request.ends_with(b"\r\n\r\n") {
+                    if stream.read(&mut byte).unwrap() == 0 {
+                        break;
+                    }
+                    request.push(byte[0]);
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .unwrap();
+                stream.write_all(body).unwrap();
+                served += 1;
+            }
+            served
+        });
+        (url, handle)
+    }
+
+    fn sha256_hex(data: &[u8]) -> String {
+        hex::encode(Sha256::digest(data))
+    }
+
+    fn dir_entries(dir: &Path) -> usize {
+        fs::read_dir(dir).unwrap().count()
+    }
+
+    #[test]
+    fn download_recovers_from_a_failed_and_a_corrupt_attempt() {
+        let (url, server) = serve(vec![
+            ("404 Not Found", b"missing"),
+            ("200 OK", b"corrupted"),
+            ("200 OK", b"payload"),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("asset.bin");
+
+        download_with_retries(
+            &url,
+            &dest,
+            None,
+            Some(&sha256_hex(b"payload")),
+            &[Duration::ZERO; 3],
+        )
+        .unwrap();
+
+        assert_eq!(server.join().unwrap(), 3);
+        assert_eq!(fs::read(&dest).unwrap(), b"payload");
+        assert_eq!(dir_entries(dir.path()), 1, "no partial file may remain");
+    }
+
+    #[test]
+    fn download_gives_up_and_leaves_nothing_behind() {
+        let (url, server) = serve(vec![("200 OK", b"tampered"), ("200 OK", b"tampered")]);
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("asset.bin");
+
+        let error = download_with_retries(
+            &url,
+            &dest,
+            None,
+            Some(&sha256_hex(b"payload")),
+            &[Duration::ZERO],
+        )
+        .unwrap_err();
+
+        assert_eq!(server.join().unwrap(), 2);
+        let message = format!("{error:#}");
+        assert!(message.contains("after 2 attempt(s)"), "{message}");
+        assert!(
+            message.contains("Checksum verification failed"),
+            "{message}"
         );
+        assert_eq!(dir_entries(dir.path()), 0);
     }
 
     /// Legacy cleanup removes pre-versioning files from the base directory but
