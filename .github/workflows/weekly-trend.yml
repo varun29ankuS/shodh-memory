@@ -148,6 +148,7 @@ jobs:
           for cat, n, r in re.findall(r'^\s+(\w+)\s+n=(\d+)\s+recall@10\s*=\s*([0-9.]+)', t, re.M):
               flag = ' ⭐' if cat == 'multi_hop' else ''
               print(f"| {cat}{flag} | {float(r):.4f} (n={n}) |")
+          if failed:
               open('PARSE_FAILED','w').close()
           PY
           cat comment.md
