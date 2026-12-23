@@ -26,9 +26,18 @@ env:
   TREND_ISSUE: '367'
 
 jobs:
-  trend:
+  # Each question ingests its own ~490-turn haystack into fresh storage and takes
+  # about 7 minutes, so 100 questions cannot finish inside one job's timeout.
+  # Five jobs each take a disjoint window of 20 from the same shuffled manifest:
+  # the sample is unchanged and nothing is shared between questions.
+  shard:
+    name: LongMemEval-100 (shard ${{ matrix.shard }})
     runs-on: ubuntu-latest
     timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4]
     env:
       # Production typer is GLiNER bi-edge — measured, never the fallback.
       # (Same pattern as recall.yml / batched-guard.yml / diag-onnx-probe.yml —
@@ -105,68 +114,89 @@ jobs:
           python3 benchmarks/longmemeval_to_harness.py --input "$JSON" --shuffle --limit 100
           wc -l tests/recall/longmemeval/manifest.jsonl
 
-      - name: Run LongMemEval-100
+      - name: Run LongMemEval shard
         run: |
           set -o pipefail
           ./target/release/recall-eval \
             --longmemeval tests/recall/longmemeval \
-            --output unused.json \
+            --longmemeval-offset $(( ${{ matrix.shard }} * 20 )) \
+            --longmemeval-limit 20 \
+            --output "shard-${{ matrix.shard }}.json" \
             --storage ./lme-storage 2>run.log | tee stdout.log
 
-      - name: Post trend comment
-        if: always()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          python3 - <<'PY' > comment.md
-          import re, subprocess, datetime
-          def text(f):
-              try: return open(f, errors='ignore').read()
-              except FileNotFoundError: return ''
-          import os
-          failed = False
-          run_url = f"{os.environ.get('GITHUB_SERVER_URL','https://github.com')}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
-          t = text('stdout.log') + text('run.log')
-          m = re.search(r'LongMemEval-S:\s*(\d+)\s*questions\s*\(NER=(\w+)\).*?recall@10\s*=\s*([0-9.]+)', t)
-          p1 = re.search(r'p@1\s*=\s*([0-9.]+)', t)
-          sha = subprocess.check_output(['git','rev-parse','--short','HEAD']).decode().strip()
-          today = datetime.date.today().isoformat()
-          print(f"### {today} — main @ {sha}")
-          if m:
-              print(f"- **recall@10 = {float(m.group(3)):.4f}** ({m.group(1)} questions, NER={m.group(2)})" + (f" · p@1 = {float(p1.group(1)):.4f}" if p1 else ""))
-          else:
-              # Loud, not decorative. A blank trend table posted every Monday reads
-              # like a report and hides the fact that the eval never finished: this
-              # job was CANCELLED by its own 330-minute timeout on 07-20, 07-27,
-              # 08-03 and 08-10 while step "Run LongMemEval-100" was still running,
-              # and each time this comment went out looking like a result.
-              print("- 🔴 **TREND UNAVAILABLE — the eval did not produce a parseable result.**")
-              print(f"- Most likely the run hit the job timeout before finishing. [Workflow run]({run_url})")
-              print("- This is a FAILURE, not a zero. Do not read the table below as a measurement.")
-              failed = True
-          print("\n| category | recall@10 |\n| --- | --- |")
-          for cat, n, r in re.findall(r'^\s+(\w+)\s+n=(\d+)\s+recall@10\s*=\s*([0-9.]+)', t, re.M):
-              flag = ' ⭐' if cat == 'multi_hop' else ''
-              print(f"| {cat}{flag} | {float(r):.4f} (n={n}) |")
-          if failed:
-              open('PARSE_FAILED','w').close()
-          PY
-          cat comment.md
-          gh issue comment "$TREND_ISSUE" --repo "$GITHUB_REPOSITORY" --body-file comment.md
-          # Fail the workflow when there was no measurement. Previously this step
-          # succeeded regardless, so four consecutive timed-out runs showed green
-          # in the Actions list while posting empty tables to the trend issue.
-          if [ -f PARSE_FAILED ]; then
-            echo "::error::Weekly trend produced no parseable recall figure — the eval did not complete."
-            exit 1
-          fi
-
-      - name: Upload logs
+      - name: Upload shard report and logs
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: weekly-trend-logs
+          name: weekly-trend-shard-${{ matrix.shard }}
           path: |
+            shard-${{ matrix.shard }}.json
             stdout.log
             run.log
           if-no-files-found: warn
+
+  trend:
+    name: Post trend
+    needs: shard
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download shard reports
+        uses: actions/download-artifact@v4
+        with:
+          pattern: weekly-trend-shard-*
+          path: shards
+
+      - name: Post trend comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p shards
+          python3 - <<'PY' > comment.md
+          import datetime, glob, json, os, subprocess
+          from collections import defaultdict
+
+          EXPECTED = 5
+          run_url = f"{os.environ.get('GITHUB_SERVER_URL','https://github.com')}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+          sha = subprocess.check_output(['git', 'rev-parse', '--short', 'HEAD']).decode().strip()
+          print(f"### {datetime.date.today().isoformat()} — main @ {sha}")
+
+          reports = []
+          for path in sorted(glob.glob('shards/*/shard-*.json')):
+              with open(path) as f:
+                  reports.append(json.load(f))
+          total = sum(r['questions'] for r in reports)
+
+          # A partial result is a different, easier or harder, sample. Posting it
+          # as the week's figure would put a false step in the trend.
+          if len(reports) != EXPECTED or total == 0:
+              print("- 🔴 **TREND UNAVAILABLE — the eval did not complete.**")
+              print(f"- {len(reports)} of {EXPECTED} shards produced a report. [Workflow run]({run_url})")
+              print("- This is a FAILURE, not a zero.")
+              open('TREND_FAILED', 'w').close()
+          else:
+              # Count-weighted, never a mean of shard means: unscorable questions
+              # and per-category counts differ between shards.
+              recall = sum(r['recall_at_k'] * r['questions'] for r in reports) / total
+              p1 = sum(r['p_at_1'] * r['questions'] for r in reports) / total
+              ner = ', '.join(sorted({r['ner_backend'] for r in reports}))
+              print(f"- **recall@10 = {recall:.4f}** ({total} questions, NER={ner}) · p@1 = {p1:.4f}")
+              cats = defaultdict(lambda: [0.0, 0])
+              for r in reports:
+                  for cat, (mean, n) in r['by_category'].items():
+                      cats[cat][0] += mean * n
+                      cats[cat][1] += n
+              print("\n| category | recall@10 |\n| --- | --- |")
+              for cat, (hits, n) in sorted(cats.items()):
+                  flag = ' ⭐' if cat == 'multi_hop' else ''
+                  print(f"| {cat}{flag} | {hits / n:.4f} (n={n}) |")
+          PY
+          cat comment.md
+          gh issue comment "$TREND_ISSUE" --repo "$GITHUB_REPOSITORY" --body-file comment.md
+          if [ -f TREND_FAILED ]; then
+            echo "::error::Weekly trend is incomplete; see the shard jobs."
+            exit 1
+          fi
